@@ -486,10 +486,23 @@
     bottom: 0;
     width: 2px;
     background: var(--red);
+    box-shadow: 0 0 6px rgba(255, 59, 48, 0.55);
     pointer-events: none;
     left: 0;
+    z-index: 4;
   }
-
+  .slicer-playhead {
+    position: absolute;
+    top: 30px;
+    bottom: 0;
+    width: 2px;
+    background: var(--green);
+    box-shadow: 0 0 8px rgba(52, 199, 89, 0.75);
+    pointer-events: none;
+    left: 0;
+    z-index: 5;
+    display: none;
+  }
   /* Slicer */
   .slicer-sens-pill {
     display: inline-flex;
@@ -504,15 +517,23 @@
     padding: 4px 10px;
     min-height: 32px;
   }
-  .trim-bar {
+  .slicer-wave-wrap {
+    position: relative;
+    background: #FAFAFC;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    width: 100%;
+  }
+  .slicer-trim-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     background: #F5F5F7;
     border: 1px solid var(--border);
     border-radius: 12px;
-    padding: 8px 12px;
+    padding: 8px 10px;
   }
   .trim-ctrl {
     display: inline-flex;
@@ -524,19 +545,17 @@
     flex: 1 1 190px;
     min-width: 170px;
   }
-  .trim-ctrl input[type="range"] { flex: 1; min-width: 80px; }
-  .trim-val {
-    color: var(--text);
-    min-width: 44px;
-    text-align: right;
-  }
-  .slicer-wave-wrap {
-    position: relative;
-    background: #FAFAFC;
+  .trim-ctrl input[type="range"] { flex: 1; min-width: 60px; }
+  .trim-num {
+    width: 62px;
     border: 1px solid var(--border);
-    border-radius: 12px;
-    overflow: hidden;
-    width: 100%;
+    background: #fff;
+    color: var(--text);
+    border-radius: 7px;
+    padding: 3px 5px;
+    font-size: 11px;
+    font-weight: 600;
+    text-align: right;
   }
   .slicer-wave-scroll {
     width: 100%;
@@ -842,27 +861,27 @@
       </div>
 
       <div id="slicerBody" class="hidden" style="display:flex;flex-direction:column;gap:10px;">
-        <div class="trim-bar">
+        <div class="slicer-trim-bar">
           <div class="trim-ctrl">
-            <span>Trim Start</span>
+            <span>Start (s)</span>
             <input id="trimStartSlider" type="range" min="0" max="1" step="0.01" value="0">
-            <span id="trimStartVal" class="mono trim-val">0.00s</span>
+            <input id="trimStartInput" class="trim-num mono" type="number" min="0" max="1" step="0.01" value="0">
           </div>
           <div class="trim-ctrl">
-            <span>Trim Einde</span>
+            <span>Eind (s)</span>
             <input id="trimEndSlider" type="range" min="0" max="1" step="0.01" value="1">
-            <span id="trimEndVal" class="mono trim-val">0.00s</span>
+            <input id="trimEndInput" class="trim-num mono" type="number" min="0" max="1" step="0.01" value="1">
           </div>
-          <div class="group">
-            <button id="trimApplyBtn" class="btn btn-primary btn-xs" type="button">Bijsnijden</button>
-            <button id="trimResetBtn" class="btn btn-xs" type="button">Herstel origineel</button>
-          </div>
+          <span id="trimDurationText" class="mono" style="font-size:11px;color:var(--muted);min-width:92px;">Selectie: 0.00s</span>
+          <button id="trimApplyBtn" class="btn btn-primary btn-xs" type="button" style="min-height:28px;padding:4px 12px;">✂ Inkorten (Trim)</button>
         </div>
+
         <div class="slicer-wave-wrap">
           <div id="slicerScroll" class="slicer-wave-scroll">
             <div id="slicerInner" class="slicer-wave-inner">
               <div id="slicerChecks" class="slicer-checks"></div>
               <canvas id="slicerCanvas" width="1000" height="180"></canvas>
+              <div id="slicerPlayhead" class="slicer-playhead"></div>
             </div>
           </div>
         </div>
@@ -944,16 +963,16 @@
 
   // Slicer State
   let slicerBuffer = null;
-  let slicerOriginalBuffer = null;
-  let slicerTrimStart = 0;
-  let slicerTrimEnd = 0;
   let slicerMarkers = []; // [{ time, enabled }]
   let slicerSens = 50;
   let slicerZoom = 1;
+  let trimStart = 0;
+  let trimEnd = 0;
   let draggingMarkerIdx = -1;
   let slicerEchoNodes = null; // { send, delay, feedback, wet }
   const activeSlicerVoices = new Map(); // keyChar -> { src, envGain }
-
+  let slicerPlayState = null; // { startSec, endSec, ctxStart, loopMode }
+  let slicerPlayheadRaf = null;
   // Defensive DOM helpers
   const $ = id => document.getElementById(id);
   const on = (id, ev, fn, opts) => {
@@ -1171,8 +1190,8 @@
     undoSlicer.push({
       buffer: slicerBuffer,
       markers: slicerMarkers.map(m => ({ ...m })),
-      trimStart: slicerTrimStart,
-      trimEnd: slicerTrimEnd
+      trimStart,
+      trimEnd
     });
     if (undoSlicer.length > 30) undoSlicer.shift();
   }
@@ -1181,10 +1200,10 @@
     if (activeTab === 'slicer') {
       if (!undoSlicer.length) { setStatus('Geen Slicer-actie om ongedaan te maken.'); return; }
       const snap = undoSlicer.pop();
-      slicerBuffer = snap.buffer || slicerBuffer;
+      if (snap.buffer !== undefined) slicerBuffer = snap.buffer;
       slicerMarkers = snap.markers;
-      slicerTrimStart = typeof snap.trimStart === 'number' ? snap.trimStart : 0;
-      slicerTrimEnd = typeof snap.trimEnd === 'number' ? snap.trimEnd : (slicerBuffer ? slicerBuffer.duration : 0);
+      trimStart = snap.trimStart !== undefined ? snap.trimStart : 0;
+      trimEnd = snap.trimEnd !== undefined ? snap.trimEnd : (slicerBuffer ? slicerBuffer.duration : 0);
       syncTrimUI();
       drawSlicerWaveform();
       renderSliceList();
@@ -1727,22 +1746,20 @@
     ensureAudio();
     try {
       const ab = await file.arrayBuffer();
-      const decoded = await audioCtx.decodeAudioData(ab);
-      slicerOriginalBuffer = decoded;
-      slicerBuffer = decoded;
-      slicerTrimStart = 0;
-      slicerTrimEnd = decoded.duration;
+      slicerBuffer = await audioCtx.decodeAudioData(ab);
       slicerMarkers = [];
       slicerZoom = 1;
-      syncTrimUI();
+      trimStart = 0;
+      trimEnd = slicerBuffer.duration;
       if ($('slicerNameInput')) $('slicerNameInput').value = file.name.replace(/\.[^/.]+$/, '');
       if ($('slicerDropZone')) $('slicerDropZone').classList.add('hidden');
       if ($('slicerBody')) $('slicerBody').classList.remove('hidden');
+      syncTrimUI();
       requestAnimationFrame(() => {
         drawSlicerWaveform();
         renderSliceList();
       });
-      setStatus(`Sample geladen (${slicerBuffer.duration.toFixed(2)}s). Gebruik Trim om in te korten, of klik Auto-Slice.`);
+      setStatus(`Sample geladen (${slicerBuffer.duration.toFixed(2)}s). Gebruik Trim om in te korten of klik Auto-Slice.`);
     } catch (err) {
       setStatus('Kon sample niet laden: ' + err.message);
     }
@@ -1750,89 +1767,70 @@
 
   function syncTrimUI() {
     const dur = slicerBuffer ? slicerBuffer.duration : 1;
-    const sEl = $('trimStartSlider');
-    const eEl = $('trimEndSlider');
-    const sVal = $('trimStartVal');
-    const eVal = $('trimEndVal');
-    if (sEl) {
-      sEl.max = dur.toFixed(3);
-      sEl.value = Math.max(0, Math.min(dur, slicerTrimStart)).toFixed(3);
-    }
-    if (eEl) {
-      eEl.max = dur.toFixed(3);
-      eEl.value = Math.max(0, Math.min(dur, slicerTrimEnd)).toFixed(3);
-    }
-    if (sVal) sVal.textContent = slicerTrimStart.toFixed(2) + 's';
-    if (eVal) eVal.textContent = slicerTrimEnd.toFixed(2) + 's';
+    const stS = $('trimStartSlider'), stI = $('trimStartInput');
+    const enS = $('trimEndSlider'), enI = $('trimEndInput');
+    const txt = $('trimDurationText');
+    if (stS) { stS.max = dur.toFixed(3); stS.value = trimStart.toFixed(2); }
+    if (stI) { stI.max = dur.toFixed(3); stI.value = trimStart.toFixed(2); }
+    if (enS) { enS.max = dur.toFixed(3); enS.value = trimEnd.toFixed(2); }
+    if (enI) { enI.max = dur.toFixed(3); enI.value = trimEnd.toFixed(2); }
+    if (txt) txt.textContent = `Selectie: ${Math.max(0, trimEnd - trimStart).toFixed(2)}s`;
   }
 
-  on('trimStartSlider', 'input', e => {
+  function updateTrimStart(val) {
     if (!slicerBuffer) return;
-    const v = parseFloat(e.target.value);
-    slicerTrimStart = Math.max(0, Math.min(slicerTrimEnd - 0.05, v));
+    const num = parseFloat(val);
+    if (Number.isNaN(num)) return;
+    trimStart = Math.max(0, Math.min(trimEnd - 0.05, num));
     syncTrimUI();
     drawSlicerWaveform();
-  });
+  }
 
-  on('trimEndSlider', 'input', e => {
+  function updateTrimEnd(val) {
     if (!slicerBuffer) return;
-    const v = parseFloat(e.target.value);
-    slicerTrimEnd = Math.min(slicerBuffer.duration, Math.max(slicerTrimStart + 0.05, v));
+    const num = parseFloat(val);
+    if (Number.isNaN(num)) return;
+    trimEnd = Math.min(slicerBuffer.duration, Math.max(trimStart + 0.05, num));
     syncTrimUI();
     drawSlicerWaveform();
-  });
+  }
+
+  on('trimStartSlider', 'input', e => updateTrimStart(e.target.value));
+  on('trimStartInput', 'input', e => updateTrimStart(e.target.value));
+  on('trimEndSlider', 'input', e => updateTrimEnd(e.target.value));
+  on('trimEndInput', 'input', e => updateTrimEnd(e.target.value));
 
   on('trimApplyBtn', 'click', () => {
     if (!slicerBuffer) return;
-    const startSec = Math.max(0, slicerTrimStart);
-    const endSec = Math.min(slicerBuffer.duration, slicerTrimEnd);
-    if (endSec - startSec < 0.05) {
-      setStatus('Kies een trim-bereik van minimaal 0.05s.');
-      return;
-    }
-    if (startSec <= 0.005 && endSec >= slicerBuffer.duration - 0.005) {
-      setStatus('Verplaats eerst Trim Start of Trim Einde om bij te snijden.');
-      return;
-    }
+    const lenSec = trimEnd - trimStart;
+    if (lenSec < 0.05) { setStatus('Selecteer minimaal 0.05s om in te korten.'); return; }
+    ensureAudio();
     pushSlicerUndo();
-    const sr = slicerBuffer.sampleRate;
-    const ch = slicerBuffer.numberOfChannels;
-    const s0 = Math.max(0, Math.floor(startSec * sr));
-    const s1 = Math.min(slicerBuffer.length, Math.floor(endSec * sr));
-    const len = Math.max(1, s1 - s0);
-    const trimmed = audioCtx.createBuffer(ch, len, sr);
-    for (let c = 0; c < ch; c++) {
-      trimmed.getChannelData(c).set(slicerBuffer.getChannelData(c).subarray(s0, s1));
-    }
-    slicerBuffer = trimmed;
-    slicerMarkers = slicerMarkers
-      .filter(m => m.time > startSec + 0.01 && m.time < endSec - 0.01)
-      .map(m => ({ time: m.time - startSec, enabled: m.enabled }));
-    slicerTrimStart = 0;
-    slicerTrimEnd = trimmed.duration;
-    slicerZoom = 1;
-    syncTrimUI();
-    drawSlicerWaveform();
-    renderSliceList();
-    setStatus(`Sample bijgesneden naar ${trimmed.duration.toFixed(2)}s (Ctrl+Z om ongedaan te maken).`);
-  });
 
-  on('trimResetBtn', 'click', () => {
-    if (!slicerOriginalBuffer) return;
-    if (slicerBuffer === slicerOriginalBuffer && slicerTrimStart === 0 && slicerTrimEnd >= slicerOriginalBuffer.duration - 0.005) {
-      setStatus('Originele sample is al actief.');
-      return;
+    const sr = slicerBuffer.sampleRate;
+    const s0 = Math.max(0, Math.floor(trimStart * sr));
+    const s1 = Math.min(slicerBuffer.length, Math.floor(trimEnd * sr));
+    const newLen = Math.max(1, s1 - s0);
+    const ch = slicerBuffer.numberOfChannels;
+    const cropped = audioCtx.createBuffer(ch, newLen, sr);
+    for (let c = 0; c < ch; c++) {
+      const src = slicerBuffer.getChannelData(c);
+      const dst = cropped.getChannelData(c);
+      dst.set(src.subarray(s0, s0 + newLen));
     }
-    pushSlicerUndo();
-    slicerBuffer = slicerOriginalBuffer;
-    slicerTrimStart = 0;
-    slicerTrimEnd = slicerOriginalBuffer.duration;
-    slicerMarkers = [];
+
+    slicerMarkers = slicerMarkers
+      .filter(m => m.time > trimStart + 0.01 && m.time < trimEnd - 0.01)
+      .map(m => ({ ...m, time: m.time - trimStart }));
+
+    slicerBuffer = cropped;
+    trimStart = 0;
+    trimEnd = cropped.duration;
     slicerZoom = 1;
     syncTrimUI();
     drawSlicerWaveform();
     renderSliceList();
-    setStatus(`Originele sample hersteld (${slicerOriginalBuffer.duration.toFixed(2)}s).`);
+    setStatus(`Sample ingekort tot ${cropped.duration.toFixed(2)}s (Ctrl+Z herstelt het volledige nummer).`);
   });
 
   on('slicerSensSlider', 'input', e => {
@@ -1949,16 +1947,16 @@
       }
 
       const t = bestSample / sr;
-      if (t - lastTime >= minGap * 0.75) {
+      if (t > 0.01 && t < slicerBuffer.duration - 0.02 && t - lastTime >= minGap) {
         found.push({ time: t, enabled: true });
         lastTime = t;
       }
     }
 
-    slicerMarkers = found.slice(0, 64);
+    slicerMarkers = found;
     drawSlicerWaveform();
     renderSliceList();
-    setStatus(`${slicerMarkers.length} slice-markers geplaatst met onset-detectie (Gevoeligheid: ${slicerSens}%).`);
+    setStatus(`Auto-Slice klaar: ${found.length} markers geplaatst (gevoeligheid ${slicerSens}%).`);
   }
 
   on('slicerAutoBtn', 'click', runAutoSlice);
@@ -1969,7 +1967,7 @@
     slicerMarkers = [];
     drawSlicerWaveform();
     renderSliceList();
-    setStatus('Alle slice-markers gewist (Ctrl+Z om te herstellen).');
+    setStatus('Alle markers gewist (Ctrl+Z herstelt).');
   });
 
   function deleteSlicerMarker(idx) {
@@ -1978,7 +1976,7 @@
     slicerMarkers.splice(idx, 1);
     drawSlicerWaveform();
     renderSliceList();
-    setStatus('Cuepoint gewist (Ctrl+Z om te herstellen).');
+    setStatus('Cuepoint gewist (Ctrl+Z herstelt).');
   }
 
   function createPingPongBuffer(startSec, endSec) {
@@ -1987,22 +1985,70 @@
     const s1 = Math.min(slicerBuffer.length, Math.floor(endSec * sr));
     const len = Math.max(1, s1 - s0);
     const ch = slicerBuffer.numberOfChannels;
-    const ppBuf = audioCtx.createBuffer(ch, len * 2, sr);
+    const buf = audioCtx.createBuffer(ch, len * 2, sr);
     for (let c = 0; c < ch; c++) {
       const src = slicerBuffer.getChannelData(c);
-      const dst = ppBuf.getChannelData(c);
+      const dst = buf.getChannelData(c);
       for (let i = 0; i < len; i++) {
-        dst[i] = src[s0 + i];
-        dst[len * 2 - 1 - i] = src[s0 + i];
+        const sample = src[s0 + i];
+        dst[i] = sample;
+        dst[len * 2 - 1 - i] = sample;
       }
     }
-    return ppBuf;
+    return buf;
+  }
+
+  function stopSlicerPlayhead(hide = true) {
+    if (slicerPlayheadRaf) {
+      cancelAnimationFrame(slicerPlayheadRaf);
+      slicerPlayheadRaf = null;
+    }
+    if (hide) {
+      slicerPlayState = null;
+      const ph = $('slicerPlayhead');
+      if (ph) ph.style.display = 'none';
+    }
+  }
+
+  function startSlicerPlayhead(startSec, endSec, loopMode) {
+    stopSlicerPlayhead(false);
+    slicerPlayState = { startSec, endSec, ctxStart: audioCtx.currentTime, loopMode };
+    const ph = $('slicerPlayhead');
+    if (ph) ph.style.display = 'block';
+
+    const tick = () => {
+      if (!slicerPlayState || !slicerBuffer || !audioCtx) {
+        stopSlicerPlayhead(true);
+        return;
+      }
+      const { startSec: s0, endSec: s1, ctxStart, loopMode: mode } = slicerPlayState;
+      const dur = Math.max(0.02, s1 - s0);
+      const elapsed = audioCtx.currentTime - ctxStart;
+      let cur = s0 + elapsed;
+
+      if (mode === 'loop') {
+        cur = s0 + (elapsed % dur);
+      } else if (mode === 'pingpong') {
+        const cycle = dur * 2;
+        const m = elapsed % cycle;
+        cur = m <= dur ? s0 + m : s1 - (m - dur);
+      } else if (elapsed >= dur) {
+        stopSlicerPlayhead(true);
+        return;
+      }
+
+      const pct = Math.max(0, Math.min(100, (cur / slicerBuffer.duration) * 100));
+      if (ph) ph.style.left = pct + '%';
+      slicerPlayheadRaf = requestAnimationFrame(tick);
+    };
+    slicerPlayheadRaf = requestAnimationFrame(tick);
   }
 
   function stopSlicerVoice(keyChar) {
     const voice = activeSlicerVoices.get(keyChar);
     if (!voice || !audioCtx) return;
     activeSlicerVoices.delete(keyChar);
+    if (activeSlicerVoices.size === 0) stopSlicerPlayhead(true);
     try {
       const now = audioCtx.currentTime;
       voice.envGain.gain.cancelScheduledValues(now);
@@ -2049,13 +2095,20 @@
       src.start(0, startSec, dur);
     }
 
+    startSlicerPlayhead(startSec, endSec, loopMode);
+
     if (keyChar) {
       const voice = { src, envGain };
       activeSlicerVoices.set(keyChar, voice);
       src.onended = () => {
         if (activeSlicerVoices.get(keyChar) === voice) {
           activeSlicerVoices.delete(keyChar);
+          if (activeSlicerVoices.size === 0) stopSlicerPlayhead(true);
         }
+      };
+    } else {
+      src.onended = () => {
+        if (activeSlicerVoices.size === 0) stopSlicerPlayhead(true);
       };
     }
   }
@@ -2161,22 +2214,22 @@
       ctx.fillRect(i, (1 + mn) * amp, 1, Math.max(1, (mx - mn) * amp));
     }
 
-    // Visual trim overlay
-    const tsX = Math.max(0, Math.min(w, (slicerTrimStart / slicerBuffer.duration) * w));
-    const teX = Math.max(0, Math.min(w, (slicerTrimEnd / slicerBuffer.duration) * w));
-    if (tsX > 1) {
-      ctx.fillStyle = 'rgba(28, 28, 30, 0.24)';
-      ctx.fillRect(0, 0, tsX, h);
+    // Visual dimmed overlay for excluded Trim regions outside [trimStart, trimEnd]
+    if (trimStart > 0.001 || trimEnd < slicerBuffer.duration - 0.001) {
+      const xStart = Math.max(0, Math.min(w, (trimStart / slicerBuffer.duration) * w));
+      const xEnd = Math.max(0, Math.min(w, (trimEnd / slicerBuffer.duration) * w));
+      ctx.fillStyle = 'rgba(28, 28, 30, 0.32)';
+      if (xStart > 0) ctx.fillRect(0, 0, xStart, h);
+      if (xEnd < w) ctx.fillRect(xEnd, 0, w - xEnd, h);
+
       ctx.strokeStyle = '#FF9500';
       ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(tsX, 0); ctx.lineTo(tsX, h); ctx.stroke();
-    }
-    if (teX < w - 1) {
-      ctx.fillStyle = 'rgba(28, 28, 30, 0.24)';
-      ctx.fillRect(teX, 0, w - teX, h);
-      ctx.strokeStyle = '#FF9500';
-      ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(teX, 0); ctx.lineTo(teX, h); ctx.stroke();
+      if (xStart > 0) {
+        ctx.beginPath(); ctx.moveTo(xStart, 0); ctx.lineTo(xStart, h); ctx.stroke();
+      }
+      if (xEnd < w) {
+        ctx.beginPath(); ctx.moveTo(xEnd, 0); ctx.lineTo(xEnd, h); ctx.stroke();
+      }
     }
 
     if ($('slicerZoomText')) $('slicerZoomText').textContent = `Zoom: ${slicerZoom.toFixed(1)}×`;
